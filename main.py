@@ -1,337 +1,227 @@
-"""Undervisited Radar: rank the Roblox games most likely to break out.
+"""Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot (JSON) from /input/<id>.in and writes a ranked list of at
-most 10 eligible game ids (visits < 25,000) to /output/<id>.out.
+Stdlib-only entry. Loads a gradient-boosted tree ensemble (weights.json,
+fitted offline on the kit's 12 practice snapshots) and, for each snapshot,
+ranks the eligible games (visits < 25000) likeliest to pass 100,000 visits
+within the following 30 days.
 
-Approach
---------
-A game breaks out when its visits reach 100,000 within 30 days, so the
-forecaster must judge whether its recent daily visits will keep growing
-hard enough, for long enough.  Three things separate the real breakouts in
-the 12 public practice snapshots from the look-alikes:
-
-* a clean, sustained exponential climb in daily visits (a log-linear fit
-  with high R^2), not a single-day spike that fades the next day;
-* a fitted level and slope that together can actually cover the gap to
-  100,000 visits (the "required slope" feature);
-* staying power, shown noisily by the favorites rate and session length.
-
-Those signals are combined by a small gradient-boosted tree ensemble
-(150 trees, 15 leaves each) fitted on the 12 practice snapshots.  Its
-fitted weights live in weights.json next to this file and are read at
-run time; this file contains no learned constants beyond the decision
-rules below.  The ensemble outputs a breakout probability per game.
-
-How many games to list depends on the week.  In a quiet week only a
-couple of games break out, so listing ten dilutes the score; in a viral
-week ten is right.  The list length is therefore the expected number of
-breakouts (the sum of the probabilities, clamped to 3..10).  When even
-the three most likely games together look unlikely (their probabilities
-sum to under 0.5), the week is most likely a no-breakout week and the
-answer is the empty list -- any pick in such a week scores 0.
-
-The program is deterministic: no randomness, no network, no clock.
+Reads /input/<id>.in (or argv paths for local testing) and writes
+{"ranked": [...]} to /output/<id>.out. Deterministic, no randomness.
 """
 
+import bisect
 import json
 import math
 import os
 import sys
-from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-WEIGHTS_PATH = HERE / "weights.json"
-ELIGIBLE_MAX_VISITS = 25000
+MAX_VISITS = 25000
 TARGET_VISITS = 100000
-FORECAST_DAYS = 30
-EMPTY_GATE = 0.5
+N_FEATURES = 28
 
 
-def _median(values):
-    ordered = sorted(values)
-    n = len(ordered)
+def _mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
+
+
+def _ols(ts, ys):
+    """Ordinary least squares of ys on ts. Returns (slope, intercept, r2)."""
+    n = len(ts)
     if n == 0:
-        return 0.0
-    mid = n // 2
-    if n % 2:
-        return float(ordered[mid])
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
+        return 0.0, 0.0, 0.0
+    mt = _mean(ts)
+    my = _mean(ys)
+    sxx = sum((t - mt) ** 2 for t in ts)
+    if sxx <= 0.0:
+        return 0.0, my, 0.0
+    sxy = sum((t - mt) * (y - my) for t, y in zip(ts, ys))
+    slope = sxy / sxx
+    intercept = my - slope * mt
+    ss_tot = sum((y - my) ** 2 for y in ys)
+    if ss_tot <= 0.0:
+        return slope, intercept, 0.0
+    ss_res = sum((y - (intercept + slope * t)) ** 2 for t, y in zip(ts, ys))
+    r2 = 1.0 - ss_res / ss_tot
+    return slope, intercept, r2
 
 
-def _mean(values):
-    return sum(values) / len(values) if values else 0.0
+def game_features(g, drift):
+    """28 features for one game record. drift is the platform drift of the
+    whole snapshot (log of total daily visits last day / first day)."""
+    d = [float(x) for x in g["daily_visits"]]
+    n = len(d)
+    V = float(g["visits"])
+    F = float(g["favorites"])
+    S = float(g["avg_session_min"])
+    A = float(g["days_since_release"])
+
+    logs = [math.log1p(x) for x in d]
+    ts = list(range(n))
+    slope14, intercept14, r2_14 = _ols(ts, logs)
+    last7 = logs[-7:]
+    slope7, _i7, r2_7 = _ols(list(range(len(last7))), last7)
+    last4 = logs[-4:]
+    slope4, _i4, _r4 = _ols(list(range(len(last4))), last4)
+
+    # Trimmed slope: drop the single biggest day, OLS on the rest (original t).
+    imax = max(range(n), key=lambda i: d[i])
+    t_trim = [t for t in ts if t != imax]
+    y_trim = [logs[t] for t in t_trim]
+    slope_trim, _it, _rt = _ols(t_trim, y_trim)
+
+    level_now = intercept14 + slope14 * (n - 1)
+
+    # 30-day projection from the fitted log line, slope clipped.
+    slope_c = min(0.3, max(-0.05, slope14))
+    proj = 0.0
+    for k in range(1, 31):
+        proj += math.exp(intercept14 + slope_c * (n - 1 + k))
+    proj_gap = math.log(V + proj) - math.log(TARGET_VISITS)
+
+    # Slope a game would need so its daily level reaches the daily rate
+    # that closes the gap to 100k in 30 days, measured 15 days out.
+    need_daily = max((TARGET_VISITS - V) / 30.0, 1.0)
+    req_slope = (math.log(need_daily) - level_now) / 15.0
+
+    mean_all = _mean(d)
+    mean3 = _mean(d[-3:])
+    mean7 = _mean(d[-7:])
+    first3 = _mean(d[:3])
+    mx = max(d) if d else 0.0
+    var = _mean([(x - mean_all) ** 2 for x in d])
+    std = math.sqrt(var)
+    n_pos = sum(1 for x in d if x > 0)
+    n_up = sum(1 for i in range(1, n) if d[i] > d[i - 1])
+    ratio = mx / max(mean_all, 1.0)
+
+    return [
+        math.log1p(V),                                        # 1
+        math.log(TARGET_VISITS) - math.log(max(V, 1.0)),      # 2
+        math.log1p(d[-1]),                                    # 3
+        math.log1p(mean3),                                    # 4
+        math.log1p(mean7),                                    # 5
+        math.log1p(mean_all),                                 # 6
+        slope14,                                              # 7
+        slope7,                                               # 8
+        slope4,                                               # 9
+        r2_14,                                                # 10
+        r2_7,                                                 # 11
+        slope_trim,                                           # 12
+        intercept14,                                          # 13
+        level_now,                                            # 14
+        proj_gap,                                             # 15
+        req_slope,                                            # 16
+        slope14 - req_slope,                                  # 17
+        F / max(V, 1.0),                                      # 18
+        math.log1p(F),                                        # 19
+        S,                                                    # 20
+        math.log(A),                                          # 21
+        n_pos / n if n else 0.0,                              # 22
+        ratio,                                                # 23
+        math.log1p(ratio),                                    # 24
+        math.log((mean3 + 1.0) / (first3 + 1.0)),              # 25
+        std / max(mean_all, 1.0),                             # 26
+        n_up / (n - 1) if n > 1 else 0.0,                     # 27
+        drift,                                                # 28
+    ]
 
 
-def _std(values):
-    if not values:
-        return 0.0
-    m = _mean(values)
-    return math.sqrt(sum((v - m) ** 2 for v in values) / len(values))
+def _bin_row(feats, edges):
+    return [bisect.bisect_right(edges[j], feats[j]) for j in range(len(feats))]
 
 
-def _ranks(values):
-    order = sorted(range(len(values)), key=lambda i: values[i])
-    ranks = [0.0] * len(values)
-    i = 0
-    while i < len(values):
-        j = i
-        while j + 1 < len(values) and values[order[j + 1]] == values[order[i]]:
-            j += 1
-        avg = (i + j) / 2.0 + 1.0
-        for k in range(i, j + 1):
-            ranks[order[k]] = avg
-        i = j + 1
-    return ranks
+def predict_probs(weights, feat_rows):
+    """Score feature rows with the stored GBT; returns probabilities."""
+    edges = weights["edges"]
+    trees = weights["trees"]
+    init = weights["init"]
+    probs = []
+    for feats in feat_rows:
+        binned = _bin_row(feats, edges)
+        raw = init
+        for tree in trees:
+            node = tree[0]
+            while node[0] >= 0:
+                # node: [feature, bin_threshold, left, right, leaf_value]
+                node = tree[node[2]] if binned[node[0]] <= node[1] else tree[node[3]]
+            raw += node[4]
+        probs.append(1.0 / (1.0 + math.exp(-raw)))
+    return probs
 
 
-def _spearman(xs, ys):
-    if len(xs) < 3:
-        return 0.0
-    rx, ry = _ranks(list(xs)), _ranks(list(ys))
-    mx, my = _mean(rx), _mean(ry)
-    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
-    den = math.sqrt(
-        sum((a - mx) ** 2 for a in rx) * sum((b - my) ** 2 for b in ry)
-    )
-    return num / den if den > 0 else 0.0
-
-
-def _log_linfit(xs, ys):
-    """Least-squares fit of y ~ slope * x + intercept; returns slope,
-    intercept, R^2 and residual standard deviation."""
-    n = len(xs)
-    if n < 2:
-        return 0.0, 0.0, 0.0, 0.0
-    mx, my = _mean(xs), _mean(ys)
-    sxx = sum((x - mx) ** 2 for x in xs)
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    slope = sxy / sxx if sxx > 0 else 0.0
-    inter = my - slope * mx
-    resid = [y - (slope * x + inter) for x, y in zip(xs, ys)]
-    ss = sum(r * r for r in resid)
-    tt = sum((y - my) ** 2 for y in ys)
-    r2 = 1.0 - ss / tt if tt > 0 else 0.0
-    return slope, inter, r2, math.sqrt(ss / n)
-
-
-def _required_slope(level, need):
-    """Growth rate r such that level * (exp(30r) - 1) / r == need."""
-    if level <= 0:
-        return 9.0
-    if FORECAST_DAYS * level >= need:
-        return -0.05
-    lo, hi = 0.0, 0.6
-    for _ in range(40):
-        mid = (lo + hi) / 2.0
-        total = level * (math.exp(FORECAST_DAYS * mid) - 1.0) / mid
-        if total < need:
-            lo = mid
-        else:
-            hi = mid
-    return (lo + hi) / 2.0
-
-
-def game_features(game, plat_big, plat_all):
-    daily = [float(v) for v in game.get("daily_visits") or []]
-    if not daily:
-        daily = [0.0]
-    ndays = len(daily)
-    pos = [(i, v) for i, v in enumerate(daily) if v > 0]
-    idx = [float(i) for i, _ in pos]
-    vals = [v for _, v in pos]
-    s_all, inter_all, r2_all, sd_all = _log_linfit(
-        idx, [math.log(v) for v in vals]
-    )
-    ordered = sorted(vals, reverse=True)
-    drop_max = len(ordered) >= 3 and ordered[0] > 3 * ordered[1]
-    trimmed = [(i, v) for i, v in pos if not (drop_max and v == ordered[0])]
-    if len(trimmed) >= 2:
-        s_tr, inter_tr, r2_tr, sd_tr = _log_linfit(
-            [float(i) for i, _ in trimmed],
-            [math.log(v) for _, v in trimmed],
-        )
-    else:
-        s_tr, inter_tr, r2_tr, sd_tr = s_all, inter_all, r2_all, sd_all
-    spear = _spearman(idx, vals)
-    level_fit = math.exp(inter_tr + s_tr * (ndays - 1))
-    visits = game.get("visits") or 0
-    need = TARGET_VISITS - visits
-    req = _required_slope(level_fit, need)
-    recent = [(i, v) for i, v in pos if i >= ndays - 7]
-    if len(recent) >= 2:
-        s7, _, _, _ = _log_linfit(
-            [float(i) for i, _ in recent],
-            [math.log(v) for _, v in recent],
-        )
-    else:
-        s7 = 0.0
-    increases = sum(1 for a, b in zip(vals[:-1], vals[1:]) if b > a)
-    last7 = daily[-7:]
-    last3 = daily[-3:]
-    prev3 = daily[-6:-3] or daily[:3]
-    favorites = game.get("favorites") or 0
-    fav_rate = favorites / visits if visits else 0.0
-    return {
-        "logLfit": math.log1p(level_fit),
-        "logmed7": math.log1p(_median(last7)),
-        "logm3": math.log1p(_mean(last3)),
-        "loglast": math.log1p(daily[-1]),
-        "s": s_tr,
-        "s_all": s_all,
-        "s7": s7,
-        "r2": r2_tr,
-        "sd": sd_tr,
-        "spear": spear,
-        "fav": fav_rate,
-        "sess": float(game.get("avg_session_min") or 0.0),
-        "logage": math.log(max(1, int(game.get("days_since_release") or 1))),
-        "age": int(game.get("days_since_release") or 1),
-        "ndays": len(pos),
-        "firstpos": pos[0][0] if pos else ndays,
-        "need_log": math.log(max(1, need)),
-        "need_over_L": need / max(1.0, level_fit),
-        "req_slope": req,
-        "slope_margin": s_tr - req,
-        "spike": ordered[0] / max(1.0, ordered[1]) if len(ordered) >= 2 else 1.0,
-        "r3": _mean(last3) / max(1.0, _mean(prev3)),
-        "m3m7": _mean(last3) / max(1.0, _mean(last7)),
-        "plat_big": plat_big,
-        "plat_all": plat_all,
-        "logvis": math.log1p(visits),
-        "inc_frac": increases / max(1, len(vals) - 1),
-        "cv": _std(daily) / max(1.0, _mean(daily)),
-    }
-
-
-class Ensemble:
-    """Tiny gradient-boosted-tree scorer loaded from weights.json."""
-
-    def __init__(self, path):
-        with open(path, "r", encoding="utf-8") as fh:
-            blob = json.load(fh)
-        self.names = blob["features"]
-        self.baseline = float(blob["baseline"])
-        self.trees = blob["trees"]
-        for tree in self.trees:
-            keys = ("f", "t", "l", "r", "leaf", "v")
-            if not all(k in tree for k in keys):
-                raise ValueError("weights.json: malformed tree")
-            if not (len(tree["f"]) == len(tree["t"]) == len(tree["l"])
-                    == len(tree["r"]) == len(tree["leaf"]) == len(tree["v"])):
-                raise ValueError("weights.json: tree arrays differ in length")
-
-    def _tree_value(self, tree, row):
-        feat, thr, left, right, leaf, value = (
-            tree["f"], tree["t"], tree["l"], tree["r"], tree["leaf"], tree["v"],
-        )
-        node = 0
-        while not leaf[node]:
-            node = left[node] if row[feat[node]] <= thr[node] else right[node]
-        return value[node]
-
-    def probability(self, features):
-        row = [float(features[name]) for name in self.names]
-        raw = self.baseline
-        for tree in self.trees:
-            raw += self._tree_value(tree, row)
-        if raw >= 0:
-            return 1.0 / (1.0 + math.exp(-raw))
-        exp_raw = math.exp(raw)
-        return exp_raw / (1.0 + exp_raw)
-
-
-def platform_ratios(games):
-    """Week drift from the platform's own daily totals: second half of
-    the window over the first half, for the established games (which
-    cannot break out) and for all games."""
-    if not games:
-        return 1.0, 1.0
-
-    def ratio(subset):
-        if not subset:
-            return 1.0
-        series = [g.get("daily_visits") or [] for g in subset]
-        n = max((len(s) for s in series), default=0)
-        if n < 2:
-            return 1.0
-        half = n // 2
-        first = sum(sum(s[:half]) for s in series)
-        second = sum(sum(s[half:]) for s in series)
-        return second / first if first > 0 else 1.0
-
-    big = [g for g in games if (g.get("visits") or 0) >= ELIGIBLE_MAX_VISITS]
-    return ratio(big), ratio(games)
-
-
-def rank_snapshot(snapshot, ensemble):
-    if not isinstance(snapshot, dict):
+def picks_from_probs(probs, gids, weights, drift):
+    """Mirror of the fitting script's pick logic."""
+    gate = weights.get("gate_top3", 0.15)
+    gate_drift = weights.get("gate_drift", 0.07)
+    min_picks = weights.get("min_picks", 3)
+    max_picks = weights.get("max_picks", 10)
+    if drift is not None and drift < gate_drift:
         return []
-    games = snapshot.get("games") or []
-    if not isinstance(games, list):
+    order = sorted(range(len(probs)), key=lambda i: (-probs[i], gids[i]))
+    top3 = sum(probs[i] for i in order[:3])
+    if top3 < gate:
         return []
-    plat_big, plat_all = platform_ratios(games)
-    scored = []
-    seen_ids = set()
-    for game in games:
-        if not isinstance(game, dict):
+    k = int(round(sum(probs)))
+    k = max(min_picks, min(max_picks, k))
+    k = min(k, len(order))
+    return [gids[i] for i in order[:k]]
+
+
+def drift_of(snap):
+    games = snap["games"]
+    first = sum(float(g["daily_visits"][0]) + 1.0 for g in games)
+    last = sum(float(g["daily_visits"][-1]) + 1.0 for g in games)
+    return math.log(last / first) if first > 0 else 0.0
+
+
+def rank_snapshot(snap, weights):
+    drift = drift_of(snap)
+    gids = []
+    rows = []
+    for g in snap["games"]:
+        if float(g["visits"]) >= MAX_VISITS:
             continue
-        gid = game.get("id")
-        if not isinstance(gid, str) or gid in seen_ids:
-            continue
-        seen_ids.add(gid)
-        visits = game.get("visits")
-        if not isinstance(visits, (int, float)) or visits >= ELIGIBLE_MAX_VISITS:
-            continue
-        daily = game.get("daily_visits")
-        if not isinstance(daily, list) or not all(
-            isinstance(v, (int, float)) and v >= 0 for v in daily
-        ):
-            continue
-        feats = game_features(game, plat_big, plat_all)
-        scored.append((ensemble.probability(feats), gid))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    if not scored:
+        gids.append(g["id"])
+        rows.append(game_features(g, drift))
+    if not gids:
         return []
-    # A tiny field carries no evidence about the week, so the
-    # no-breakout gate only applies to a full-size snapshot.
-    if len(scored) >= 10:
-        top3 = sum(p for p, _ in scored[:3])
-        if top3 < EMPTY_GATE:
-            return []
-    expected = sum(p for p, _ in scored)
-    k = int(round(expected))
-    k = max(3, min(10, k))
-    return [gid for _, gid in scored[:k]]
+    probs = predict_probs(weights, rows)
+    return picks_from_probs(probs, gids, weights, drift)
+
+
+def load_weights():
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "weights.json"), "r", encoding="utf-8") as fh:
+        return json.load(fh)
 
 
 def main(argv):
-    ensemble = Ensemble(WEIGHTS_PATH)
-    in_dir = Path("/input")
-    out_dir = Path("/output")
-    inputs = []
-    if in_dir.is_dir():
-        inputs = sorted(in_dir.glob("*.in"))
-    if not inputs and len(argv) > 1:
-        inputs = [Path(argv[1])]
-    if not inputs:
-        # No mounted case: read a snapshot from stdin and answer on stdout.
-        data = sys.stdin.read()
-        snapshot = json.loads(data) if data.strip() else {"games": []}
-        print(json.dumps({"ranked": rank_snapshot(snapshot, ensemble)}))
-        return 0
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for in_path in inputs:
-        try:
-            with open(in_path, "r", encoding="utf-8") as fh:
-                snapshot = json.load(fh)
-        except Exception:
-            snapshot = {"games": []}
-        ranked = rank_snapshot(snapshot, ensemble)
-        out_path = out_dir / (in_path.stem + ".out")
+    weights = load_weights()
+    if argv:
+        in_paths = argv
+        out_dir = "/tmp/radar_out"
+    else:
+        in_dir = "/input"
+        if not os.path.isdir(in_dir):
+            sys.stderr.write("no /input directory and no input paths given\n")
+            return 2
+        in_paths = sorted(
+            os.path.join(in_dir, f)
+            for f in os.listdir(in_dir)
+            if f.endswith(".in")
+        )
+        out_dir = "/output"
+    os.makedirs(out_dir, exist_ok=True)
+    for path in in_paths:
+        with open(path, "r", encoding="utf-8") as fh:
+            snap = json.load(fh)
+        ranked = rank_snapshot(snap, weights)
+        cid = os.path.splitext(os.path.basename(path))[0]
+        out_path = os.path.join(out_dir, cid + ".out")
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"ranked": ranked}) + "\n")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    sys.exit(main(sys.argv[1:]))
