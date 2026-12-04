@@ -1,60 +1,51 @@
-[![make.fun](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/badge.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![make.fun](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/badge-live.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![make.fun](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/badge-prize.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-
 # Undervisited Radar
 
-Entry for the [make.fun bounty "Undervisited Radar: Rank the Next Roblox Breakout"](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) ($500).
+[![Make.fun bounty](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/badge)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![Make.fun bounty](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/badge)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![Make.fun bounty](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/badge)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-The program reads one snapshot of Roblox game records from `/input/<id>.in`
-and writes a ranked list of at most 10 eligible game ids (under 25,000
-visits) to `/output/<id>.out` — the games it expects to pass 100,000 visits
-within the 30 days after the snapshot, likeliest first.
+Rank the next Roblox breakout: given one snapshot of game records, list the
+(at most 10) eligible games — under 25,000 total visits — likeliest to pass
+100,000 visits within the 30 days after the snapshot, likeliest first.
 
 ## How it works
 
-A breakout needs its daily visits to keep growing hard enough, for long
-enough, to cover the gap to 100,000. The forecaster scores each eligible
-game on:
+`main.py` is a stdlib-only program. For every game it computes 28 features
+from the daily-visits history and the game's totals:
 
-- **Sustained exponential climb** — a log-linear fit to its 14 daily
-  counts, with a spike day trimmed out. Real breakouts climb cleanly
-  (high R²); one-day spikes that fade the next day do not.
-- **Whether the climb can cover the gap** — the fitted level and slope
-  against the growth rate the game would actually need ("required
-  slope").
-- **Staying power** — favorites rate and average session length, which
-  show, noisily, whether growth persists instead of fizzling.
+- level and momentum: log visits, last-day / last-3 / last-7 / overall means,
+  OLS slopes of log daily visits over 14, 7 and 4 days, R² of the fits, a
+  trimmed slope (biggest day dropped), and the fitted log level now;
+- headroom: distance to 100,000 visits, a 30-day projection from the fitted
+  log line (slope clipped to [-0.05, 0.3]), the slope the game would need to
+  close the gap, and the gap between the two;
+- staying power: favorites share, log favorites, average session length,
+  days since release;
+- shape: share of active days, spike ratio, last-3 vs first-3 growth,
+  variability, share of rising days;
+- platform drift: log of total daily visits on the last day vs the first
+  day, across all games in the snapshot.
 
-These signals feed a small gradient-boosted tree ensemble (150 trees,
-15 leaves each, fitted on the kit's 12 public practice snapshots) whose
-fitted weights live in `weights.json`. It outputs a breakout probability
-per game.
-
-**List length adapts to the week.** The number listed is the expected
-number of breakouts (the sum of the probabilities, clamped to 3–10):
-a quiet week gets a short list, a viral week a full one. When even the
-three most likely games together look unlikely (probabilities summing
-under 0.5), the week is most likely a no-breakout week and the answer is
-the empty list — any pick in such a week scores 0.
-
-## Results on the public examples
-
-Leave-one-snapshot-out validation on the 12 practice snapshots (model
-trained on 11, tested on the held-out one): mean checker score 0.70,
-11 of 12 passing at the 0.4 bar, including all three no-breakout weeks
-via the empty-list gate. The final model (trained on all 12) passes all
-13 public examples locally, most with a perfect score, in ~0.1 s per case
-(cap: 2 s).
+A gradient-boosted tree ensemble (150 trees, 15 leaves, fitted offline on
+the kit's 12 practice snapshots) turns the features into a breakout
+probability per game. Picks are ranked by probability; the number of picks
+is the rounded expected number of breakouts, clamped to 3–10. Two gates
+return an empty list: the platform drift below 0.07 (a shrinking week looks
+like a no-breakout week) or the top-3 probabilities summing below 0.15.
 
 ## Files
 
-- `main.py` — the entrypoint (Python 3.13, standard library only).
-- `weights.json` — the fitted ensemble weights (one line of JSON).
+- `main.py` — the entry, stdlib only (`json`, `math`, `os`, `sys`, `bisect`).
+  Reads `/input/<id>.in`, writes `{"ranked": [...]}` to `/output/<id>.out`.
+  Deterministic, no randomness, ~0.1 s per case.
+- `weights.json` — the fitted ensemble (150 trees) plus the gate thresholds.
 - `LICENSE` — MIT.
 
-## Run locally
+## Validation (local, kit's 12 practice snapshots + tiny example)
 
-```sh
-python3 main.py examples/input/p01.in   # writes /output/p01.out
-```
+- Leave-one-snapshot-out: mean checker score 0.678, 11/12 passing at the
+  0.4 bar (weakest p01, 0.30).
+- Final model on all 13 public examples: 13/13 pass, mean score 0.964
+  (ex1 1.000, p01–p02 0.765, p03–p09 1.000, p10–p12 1.000 on empty lists).
+- Byte-identical output across two full runs; max 0.102 s per case
+  (cap 2 s).
